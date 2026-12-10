@@ -36,8 +36,14 @@ async function groupBySlug(slug) {
   return g;
 }
 async function questionsOf(gid) {
-  return ok(await db.from('questions').select('id,prompt,required,position').eq('group_id', gid).order('position'));
+  const rows = ok(await db.from('questions').select('id,prompt,required,position,options,allow_other').eq('group_id', gid).order('position'));
+  return rows.map(({ allow_other, ...r }) => ({ ...r, allowOther: allow_other }));
 }
+const qrow = (gid, x, i) => ({
+  group_id: gid, position: i, prompt: x.prompt.trim(), required: !!x.required,
+  options: (Array.isArray(x.options) ? x.options : []).map((o) => String(o).trim()).filter(Boolean).slice(0, 12),
+  allow_other: !!x.allowOther,
+});
 // joined = chose their own PIN, done = answered every required question
 async function memberStatus(g) {
   const [members, qs] = await Promise.all([
@@ -82,7 +88,7 @@ app.post('/api/groups', wrap(async (q, s) => {
   const pins = members.filter((m) => m.name?.trim()).map((m) => ({ name: m.name.trim(), pin: isPin(m.pin) ? String(m.pin) : rpin() }));
   ok(await db.from('members').insert(await Promise.all(pins.map(async (p, i) => ({ group_id: g.id, name: p.name, color: COLORS[i % COLORS.length], pin_hash: await bcrypt.hash(p.pin, 8) })))));
   const qs = questions.filter((x) => x.prompt?.trim());
-  if (qs.length) ok(await db.from('questions').insert(qs.map((x, i) => ({ group_id: g.id, position: i, prompt: x.prompt.trim(), required: !!x.required }))));
+  if (qs.length) ok(await db.from('questions').insert(qs.map((x, i) => qrow(g.id, x, i))));
   s.json({ slug, adminToken, pins });
 }));
 
@@ -174,7 +180,7 @@ app.put('/api/admin/:slug/questions', adminAuth, wrap(async (q, s) => {
   notDrawn(q.g);
   ok(await db.from('questions').delete().eq('group_id', q.g.id));
   const qs = (q.body.questions || []).filter((x) => x.prompt?.trim());
-  if (qs.length) ok(await db.from('questions').insert(qs.map((x, i) => ({ group_id: q.g.id, position: i, prompt: x.prompt.trim(), required: !!x.required }))));
+  if (qs.length) ok(await db.from('questions').insert(qs.map((x, i) => qrow(q.g.id, x, i))));
   s.json({ ok: true });
 }));
 app.post('/api/admin/:slug/members', adminAuth, wrap(async (q, s) => {
