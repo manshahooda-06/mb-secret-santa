@@ -6,8 +6,10 @@ import crypto from 'node:crypto';
 import { derange } from './draw.js';
 
 const { SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, JWT_SECRET, PORT = 3000 } = process.env;
-if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !JWT_SECRET) throw new Error('Set SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY and JWT_SECRET (see .env.example)');
-const db = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } });
+// Don't crash at import time (that is what shows up as FUNCTION_INVOCATION_FAILED on Vercel).
+const missing = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'JWT_SECRET'].filter((k) => !process.env[k]);
+if (missing.length) console.error('Missing env vars: ' + missing.join(', '));
+const db = missing.length ? null : createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } });
 
 const ok = (r) => { if (r.error) throw r.error; return r.data; };
 const bad = (status, msg, extra = {}) => Object.assign(new Error(msg), { status, ...extra });
@@ -25,6 +27,7 @@ const isPin = (p) => /^\d{4}$/.test(String(p));
 const app = express();
 app.use(express.json({ limit: '100kb' }));
 app.use(express.static('public'));
+app.use('/api', (q, s, n) => missing.length ? s.status(500).json({ error: 'Server not configured. Missing env vars: ' + missing.join(', ') }) : n());
 
 // ---------- helpers ----------
 async function groupBySlug(slug) {
@@ -33,22 +36,7 @@ async function groupBySlug(slug) {
   return g;
 }
 async function questionsOf(gid) {
-  const rows = ok(await db.from('questions').select('id,prompt,required,position,options,allow_other').eq('group_id', gid).order('position'));
-  return rows.map((q) => ({
-    id: q.id, prompt: q.prompt, required: q.required,
-    options: Array.isArray(q.options) ? q.options : [],
-    allowOther: !!q.allow_other,
-  }));
-}
-function questionRows(gid, questions) {
-  return (questions || []).filter((x) => x.prompt?.trim()).map((x, i) => ({
-    group_id: gid,
-    position: i,
-    prompt: String(x.prompt).trim().slice(0, 200),
-    required: !!x.required,
-    options: [...new Set((Array.isArray(x.options) ? x.options : []).map((o) => String(o).trim()).filter(Boolean))].slice(0, 12),
-    allow_other: !!(x.allowOther || x.allow_other),
-  }));
+  return ok(await db.from('questions').select('id,prompt,required,position').eq('group_id', gid).order('position'));
 }
 // joined = chose their own PIN, done = answered every required question
 async function memberStatus(g) {
@@ -93,8 +81,8 @@ app.post('/api/groups', wrap(async (q, s) => {
   const g = ok(await db.from('groups').insert({ slug, name: name.trim(), exchange_date: date || null, price_cap: cap || null, admin_hash: sha(adminToken) }).select().single());
   const pins = members.filter((m) => m.name?.trim()).map((m) => ({ name: m.name.trim(), pin: isPin(m.pin) ? String(m.pin) : rpin() }));
   ok(await db.from('members').insert(await Promise.all(pins.map(async (p, i) => ({ group_id: g.id, name: p.name, color: COLORS[i % COLORS.length], pin_hash: await bcrypt.hash(p.pin, 8) })))));
-  const qs = questionRows(g.id, questions);
-  if (qs.length) ok(await db.from('questions').insert(qs));
+  const qs = questions.filter((x) => x.prompt?.trim());
+  if (qs.length) ok(await db.from('questions').insert(qs.map((x, i) => ({ group_id: g.id, position: i, prompt: x.prompt.trim(), required: !!x.required }))));
   s.json({ slug, adminToken, pins });
 }));
 
@@ -185,8 +173,8 @@ app.patch('/api/admin/:slug', adminAuth, wrap(async (q, s) => {
 app.put('/api/admin/:slug/questions', adminAuth, wrap(async (q, s) => {
   notDrawn(q.g);
   ok(await db.from('questions').delete().eq('group_id', q.g.id));
-  const qs = questionRows(q.g.id, q.body.questions);
-  if (qs.length) ok(await db.from('questions').insert(qs));
+  const qs = (q.body.questions || []).filter((x) => x.prompt?.trim());
+  if (qs.length) ok(await db.from('questions').insert(qs.map((x, i) => ({ group_id: q.g.id, position: i, prompt: x.prompt.trim(), required: !!x.required }))));
   s.json({ ok: true });
 }));
 app.post('/api/admin/:slug/members', adminAuth, wrap(async (q, s) => {
@@ -235,4 +223,5 @@ app.post('/api/admin/:slug/draw', adminAuth, wrap(async (q, s) => {
   s.json({ ok: true }); // deliberately returns nothing about who got whom
 }));
 
-app.listen(PORT, () => console.log(`Secret Santa running on http://localhost:${PORT}`));
+export default app; // Vercel runs the exported app; locally we listen ourselves
+if (!process.env.VERCEL) app.listen(PORT, () => console.log(`Secret Santa running on http://localhost:${PORT}`));
